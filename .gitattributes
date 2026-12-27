@@ -1,0 +1,4 @@
+/.agents export-ignore
+/.codebuffignore export-ignore
+/.release-check-allow export-ignore
+/scripts export-ignore

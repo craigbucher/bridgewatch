@@ -1,0 +1,7 @@
+[Unit]
+Description=Delete old Tor bridge snapshots
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/bridgewatch prune --keep-days 90
+NoNewPrivileges=true

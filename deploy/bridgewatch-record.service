@@ -1,0 +1,7 @@
+[Unit]
+Description=Record Tor bridge snapshots
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/bridgewatch record
+NoNewPrivileges=true

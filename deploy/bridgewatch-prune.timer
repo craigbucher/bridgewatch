@@ -1,0 +1,9 @@
+[Unit]
+Description=Delete old Tor bridge snapshots every week
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
