@@ -22,7 +22,7 @@ wheels = [
 
 [[package]]
 name = "bridgewatch"
-version = "0.1.2"
+version = "0.1.4"
 source = { editable = "." }
 dependencies = [
     { name = "rich" },

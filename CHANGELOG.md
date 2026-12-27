@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.4 - 2026-12-27
+
+- Fix: the 0.1.3 changelog entry was missing from the 0.1.3 release.
+
+## 0.1.3 - 2026-12-27
+
+- Add a `pi` backend that reports Raspberry Pi under-voltage, throttling, and temperature flags.
+- `status` now checks all applicable backends by default (`--backend all|tor|pi`).
+- `history` shows `-` for backends without byte counters.
+- `record` stores the snapshots it collected even if one backend fails.
+- License under GPL-3.0-or-later.
+
 ## 0.1.2 - 2026-12-23
 
 - Add README.
