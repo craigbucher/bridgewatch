@@ -1,0 +1,7 @@
+[Unit]
+Description=Send Tor bridge alerts
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/bridgewatch alert
+NoNewPrivileges=true

@@ -12,9 +12,12 @@ import pytest
 
 from bridgewatch.backends.base import Snapshot
 from bridgewatch.store import (
+    AlertRow,
+    ConditionState,
     Store,
     aggregate_days,
     default_db_path,
+    format_no_traffic_warnings,
     no_traffic_warnings,
 )
 
@@ -93,9 +96,9 @@ def test_store_creates_folders_schema_version_and_index(tmp_path: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-        assert {"snapshots", "schema_version"} <= tables
+        assert {"snapshots", "schema_version", "alerts"} <= tables
         version = conn.execute("SELECT version FROM schema_version").fetchone()
-        assert version == (1,)
+        assert version == (2,)
         indexes = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' "
             "AND tbl_name = 'snapshots'"
@@ -311,6 +314,10 @@ def test_aggregate_days_splits_by_local_day_and_uses_previous_day_baseline() -> 
     ]
 
 
+def _traffic_warnings(snapshots: list[Snapshot], *, now: datetime) -> list[str]:
+    return format_no_traffic_warnings(no_traffic_warnings(snapshots, now=now))
+
+
 def test_warning_when_healthy_for_24h_without_byte_increase() -> None:
     now = _utc(2026, 12, 22, 12)
     snapshots = [
@@ -319,7 +326,7 @@ def test_warning_when_healthy_for_24h_without_byte_increase() -> None:
         _snapshot(now - timedelta(hours=1), bytes_read=1000, bytes_written=100),
     ]
 
-    warnings = no_traffic_warnings(snapshots, now=now)
+    warnings = _traffic_warnings(snapshots, now=now)
 
     assert len(warnings) == 1
     assert warnings[0].startswith("tor:")
@@ -333,7 +340,7 @@ def test_no_warning_with_less_than_24h_of_data() -> None:
         _snapshot(now - timedelta(hours=1), bytes_read=1000, bytes_written=100),
     ]
 
-    assert no_traffic_warnings(snapshots, now=now) == []
+    assert _traffic_warnings(snapshots, now=now) == []
 
 
 def test_no_warning_when_uptime_restarted_with_same_bytes() -> None:
@@ -353,7 +360,7 @@ def test_no_warning_when_uptime_restarted_with_same_bytes() -> None:
         ),
     ]
 
-    assert no_traffic_warnings(snapshots, now=now) == []
+    assert _traffic_warnings(snapshots, now=now) == []
 
 
 def test_no_warning_when_bytes_increased() -> None:
@@ -363,7 +370,7 @@ def test_no_warning_when_bytes_increased() -> None:
         _snapshot(now - timedelta(hours=1), bytes_read=1500, bytes_written=100),
     ]
 
-    assert no_traffic_warnings(snapshots, now=now) == []
+    assert _traffic_warnings(snapshots, now=now) == []
 
 
 def test_no_warning_when_recent_check_is_unhealthy() -> None:
@@ -378,4 +385,122 @@ def test_no_warning_when_recent_check_is_unhealthy() -> None:
         ),
     ]
 
-    assert no_traffic_warnings(snapshots, now=now) == []
+    assert _traffic_warnings(snapshots, now=now) == []
+
+
+def _create_v1_db(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    conn.execute("INSERT INTO schema_version (version) VALUES (1)")
+    conn.execute(
+        "CREATE TABLE snapshots ("
+        "id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, "
+        "backend TEXT NOT NULL, healthy INTEGER NOT NULL, "
+        "uptime_s INTEGER, bytes_read INTEGER, bytes_written INTEGER, "
+        "clients_24h INTEGER, details TEXT NOT NULL, problems TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE INDEX idx_snapshots_backend_timestamp ON snapshots (backend, timestamp)"
+    )
+    conn.execute(
+        "INSERT INTO snapshots (timestamp, backend, healthy, uptime_s, "
+        "bytes_read, bytes_written, clients_24h, details, problems) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (1766399696, "tor", 1, 3600, 1000, 100, 3, "{}", "[]"),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_store_migrates_schema_v1_and_keeps_snapshots(tmp_path: Path) -> None:
+    db_path = tmp_path / "history.db"
+    _create_v1_db(db_path)
+
+    store = Store(db_path)
+    alerts = store.list_alerts()
+    rows = store.snapshots_since(_utc(2000, 1, 1))
+    store.close()
+
+    assert alerts == []
+    assert len(rows) == 1
+    assert rows[0].backend == "tor"
+    assert rows[0].bytes_read == 1000
+
+    conn = sqlite3.connect(db_path)
+    try:
+        version = conn.execute("SELECT version FROM schema_version").fetchone()
+        assert version == (2,)
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "alerts" in tables
+        count = conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()
+        assert count == (1,)
+    finally:
+        conn.close()
+
+
+def test_store_refuses_unknown_schema_version(tmp_path: Path) -> None:
+    db_path = tmp_path / "history.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    conn.execute("INSERT INTO schema_version (version) VALUES (99)")
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(sqlite3.DatabaseError, match="unsupported schema version: 99"):
+        Store(db_path)
+
+
+def test_store_alert_rows_upsert_list_and_delete(tmp_path: Path) -> None:
+    store = Store(tmp_path / "history.db")
+    store.upsert_alert(AlertRow("tor", "no_traffic", 100, 100))
+    store.upsert_alert(AlertRow("all", "no_data", 200, 200))
+    store.upsert_alert(AlertRow("tor", "no_traffic", 100, 300))
+
+    assert store.list_alerts() == [
+        AlertRow("all", "no_data", 200, 200),
+        AlertRow("tor", "no_traffic", 100, 300),
+    ]
+
+    store.delete_alert("tor", "no_traffic")
+    assert store.list_alerts() == [AlertRow("all", "no_data", 200, 200)]
+    store.close()
+
+
+def test_no_traffic_results_report_active_clear_and_unknown() -> None:
+    now = _utc(2026, 12, 22, 12)
+    snapshots = [
+        _snapshot(
+            now - timedelta(hours=25), backend="tor", bytes_read=1000, bytes_written=100
+        ),
+        _snapshot(
+            now - timedelta(hours=1), backend="tor", bytes_read=1000, bytes_written=100
+        ),
+        _snapshot(
+            now - timedelta(hours=25), backend="pi", bytes_read=1000, bytes_written=100
+        ),
+        _snapshot(
+            now - timedelta(hours=1), backend="pi", bytes_read=1500, bytes_written=100
+        ),
+        _snapshot(
+            now - timedelta(hours=1),
+            backend="short",
+            bytes_read=1000,
+            bytes_written=100,
+        ),
+    ]
+
+    results = {
+        result.backend: result.state
+        for result in no_traffic_warnings(snapshots, now=now)
+    }
+
+    assert results == {
+        "pi": ConditionState.CLEAR,
+        "short": ConditionState.UNKNOWN,
+        "tor": ConditionState.ACTIVE,
+    }

@@ -1,6 +1,6 @@
 [project]
 name = "bridgewatch"
-version = "0.1.4"
+version = "0.1.5"
 description = "BridgeWatch CLI"
 requires-python = ">=3.12"
 dependencies = [

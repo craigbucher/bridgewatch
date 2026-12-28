@@ -1,4 +1,4 @@
-"""Shared test fakes for backends."""
+"""Shared test fakes for backends and alert sending."""
 
 from collections.abc import Mapping
 
@@ -18,3 +18,17 @@ class FakeController:
     def close(self) -> None:
         """Record that the controller was closed."""
         self.close_calls += 1
+
+
+class FakeSender:
+    """Fake alert sender that records messages and can raise an error."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.sent: list[tuple[str, str]] = []
+        self.error = error
+
+    def send(self, title: str, message: str) -> None:
+        """Record one message, or raise the configured error."""
+        if self.error is not None:
+            raise self.error
+        self.sent.append((title, message))

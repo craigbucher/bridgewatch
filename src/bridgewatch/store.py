@@ -7,16 +7,42 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from bridgewatch.backends.base import Snapshot
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SQLITE_TIMEOUT_S = 10
 _COLUMNS = (
     "timestamp, backend, healthy, uptime_s, bytes_read, bytes_written, "
     "clients_24h, details, problems"
+)
+_SNAPSHOTS_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS snapshots ("
+    "id INTEGER PRIMARY KEY, "
+    "timestamp INTEGER NOT NULL, "
+    "backend TEXT NOT NULL, "
+    "healthy INTEGER NOT NULL, "
+    "uptime_s INTEGER, "
+    "bytes_read INTEGER, "
+    "bytes_written INTEGER, "
+    "clients_24h INTEGER, "
+    "details TEXT NOT NULL, "
+    "problems TEXT NOT NULL)"
+)
+_SNAPSHOTS_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_snapshots_backend_timestamp "
+    "ON snapshots (backend, timestamp)"
+)
+_ALERTS_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS alerts ("
+    "backend TEXT NOT NULL, "
+    "condition TEXT NOT NULL, "
+    "first_seen INTEGER NOT NULL, "
+    "last_sent INTEGER NOT NULL, "
+    "PRIMARY KEY (backend, condition))"
 )
 
 
@@ -57,6 +83,24 @@ def _row_to_snapshot(row: tuple[Any, ...]) -> Snapshot:
     )
 
 
+class ConditionState(StrEnum):
+    """State of an alert condition for one backend."""
+
+    ACTIVE = "active"
+    CLEAR = "clear"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class AlertRow:
+    """Stored alert state for one condition on one backend."""
+
+    backend: str
+    condition: str
+    first_seen: int
+    last_sent: int
+
+
 class Store:
     """Read and write snapshots in a SQLite database."""
 
@@ -72,31 +116,20 @@ class Store:
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)"
             )
-            self._conn.execute(
-                "CREATE TABLE IF NOT EXISTS snapshots ("
-                "id INTEGER PRIMARY KEY, "
-                "timestamp INTEGER NOT NULL, "
-                "backend TEXT NOT NULL, "
-                "healthy INTEGER NOT NULL, "
-                "uptime_s INTEGER, "
-                "bytes_read INTEGER, "
-                "bytes_written INTEGER, "
-                "clients_24h INTEGER, "
-                "details TEXT NOT NULL, "
-                "problems TEXT NOT NULL)"
-            )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_snapshots_backend_timestamp "
-                "ON snapshots (backend, timestamp)"
-            )
             row = self._conn.execute(
                 "SELECT version FROM schema_version LIMIT 1"
             ).fetchone()
             if row is None:
+                self._conn.execute(_SNAPSHOTS_TABLE_SQL)
+                self._conn.execute(_SNAPSHOTS_INDEX_SQL)
+                self._conn.execute(_ALERTS_TABLE_SQL)
                 self._conn.execute(
                     "INSERT INTO schema_version (version) VALUES (?)",
                     (SCHEMA_VERSION,),
                 )
+            elif row[0] == 1:
+                self._conn.execute(_ALERTS_TABLE_SQL)
+                self._conn.execute("UPDATE schema_version SET version = 2")
             elif row[0] != SCHEMA_VERSION:
                 raise sqlite3.DatabaseError(f"unsupported schema version: {row[0]}")
 
@@ -145,6 +178,39 @@ class Store:
                 (_to_epoch(cutoff),),
             )
         return int(cursor.rowcount)
+
+    def list_alerts(self) -> list[AlertRow]:
+        """Return all alert rows ordered by condition and backend."""
+        rows = self._conn.execute(
+            "SELECT backend, condition, first_seen, last_sent "
+            "FROM alerts ORDER BY condition, backend"
+        ).fetchall()
+        return [AlertRow(*row) for row in rows]
+
+    def upsert_alert(self, alert: AlertRow) -> None:
+        """Insert or update one alert row."""
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO alerts (backend, condition, first_seen, last_sent) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (backend, condition) DO UPDATE SET "
+                "first_seen = excluded.first_seen, "
+                "last_sent = excluded.last_sent",
+                (
+                    alert.backend,
+                    alert.condition,
+                    alert.first_seen,
+                    alert.last_sent,
+                ),
+            )
+
+    def delete_alert(self, backend: str, condition: str) -> None:
+        """Delete one alert row."""
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM alerts WHERE backend = ? AND condition = ?",
+                (backend, condition),
+            )
 
     def close(self) -> None:
         """Close the database connection."""
@@ -260,21 +326,33 @@ def aggregate_days(
     return result
 
 
-def no_traffic_warnings(snapshots: Sequence[Snapshot], *, now: datetime) -> list[str]:
-    """Return one warning per backend healthy for 24 h with no byte increase."""
+@dataclass(frozen=True)
+class NoTrafficResult:
+    """No-traffic check result for one backend."""
+
+    backend: str
+    state: ConditionState
+
+
+def no_traffic_warnings(
+    snapshots: Sequence[Snapshot], *, now: datetime
+) -> list[NoTrafficResult]:
+    """Return the no-traffic state for each backend in the snapshots."""
     cutoff = now - timedelta(hours=24)
     grouped: dict[str, list[Snapshot]] = defaultdict(list)
     for snapshot in snapshots:
         grouped[snapshot.backend].append(snapshot)
 
-    warnings: list[str] = []
+    results: list[NoTrafficResult] = []
     for backend in sorted(grouped):
         ordered = sorted(grouped[backend], key=lambda item: item.timestamp)
         older = [item for item in ordered if item.timestamp <= cutoff]
         recent = [item for item in ordered if item.timestamp > cutoff]
         if not older or not recent:
+            results.append(NoTrafficResult(backend, ConditionState.UNKNOWN))
             continue
         if not all(item.healthy for item in recent):
+            results.append(NoTrafficResult(backend, ConditionState.CLEAR))
             continue
         prev_read = next(
             (
@@ -293,6 +371,7 @@ def no_traffic_warnings(snapshots: Sequence[Snapshot], *, now: datetime) -> list
             None,
         )
         if prev_read is None and prev_written is None:
+            results.append(NoTrafficResult(backend, ConditionState.UNKNOWN))
             continue
         prev_uptime = next(
             (item.uptime_s for item in reversed(older) if item.uptime_s is not None),
@@ -316,8 +395,25 @@ def no_traffic_warnings(snapshots: Sequence[Snapshot], *, now: datetime) -> list
                         item.bytes_written, prev_written, restarted=restarted
                     )
                 prev_written = item.bytes_written
-        if saw_reading and total == 0:
-            warnings.append(
-                f"{backend}: healthy for the last 24 hours, but bytes did not increase"
-            )
-    return warnings
+        if not saw_reading:
+            state = ConditionState.UNKNOWN
+        elif total == 0:
+            state = ConditionState.ACTIVE
+        else:
+            state = ConditionState.CLEAR
+        results.append(NoTrafficResult(backend, state))
+    return results
+
+
+def format_no_traffic_warning(backend: str) -> str:
+    """Return the history warning text for one backend."""
+    return f"{backend}: healthy for the last 24 hours, but bytes did not increase"
+
+
+def format_no_traffic_warnings(results: Sequence[NoTrafficResult]) -> list[str]:
+    """Return the history warning lines for active no-traffic results."""
+    return [
+        format_no_traffic_warning(result.backend)
+        for result in results
+        if result.state is ConditionState.ACTIVE
+    ]

@@ -7,6 +7,13 @@ import typer
 from rich.console import Console
 
 from bridgewatch import __version__
+from bridgewatch.alerts import (
+    TITLE,
+    AlertSendError,
+    NtfySender,
+    run_alerts,
+    scrub,
+)
 from bridgewatch.backends.base import Backend
 from bridgewatch.backends.pi import PiBackend
 from bridgewatch.backends.tor import TorBackend
@@ -23,6 +30,7 @@ from bridgewatch.store import (
     Store,
     aggregate_days,
     default_db_path,
+    format_no_traffic_warnings,
     no_traffic_warnings,
 )
 
@@ -216,7 +224,7 @@ def history(
         store.close()
 
     day_stats = aggregate_days(rows, window_start=window_start, now=now)
-    warnings = no_traffic_warnings(rows, now=now)
+    warnings = format_no_traffic_warnings(no_traffic_warnings(rows, now=now))
     if output_format == "json":
         typer.echo(format_history_json(day_stats, warnings))
     else:
@@ -261,6 +269,60 @@ def detect() -> None:
             typer.echo(f"{backend.name}: not available: {reason}")
     if available == 0:
         raise typer.Exit(code=1)
+
+
+@app.command()
+def alert(
+    test: bool = typer.Option(False, "--test", help="Send one test notification."),
+) -> None:
+    """Send phone alerts when stored history shows a problem."""
+    config = _load_config()
+    alert_config = config.alert
+    if alert_config is None:
+        if test:
+            typer.echo(
+                "Error: alerts are not configured; add an [alert] section "
+                "to config.toml.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        typer.echo("Alerts disabled: no [alert] section in config.")
+        return
+    secrets = tuple(
+        secret
+        for secret in (alert_config.topic, alert_config.token)
+        if secret is not None
+    )
+    sender = NtfySender(alert_config)
+    if test:
+        body = scrub("home server: test alert", secrets)
+        try:
+            sender.send(TITLE, body)
+        except AlertSendError as exc:
+            detail = scrub(str(exc), secrets)
+            logging.getLogger("bridgewatch").debug("alert test failed: %s", detail)
+            typer.echo(f"Error: {detail}", err=True)
+            raise typer.Exit(code=2)
+        return
+    store = _open_store()
+    try:
+        errors = run_alerts(
+            store,
+            alert_config,
+            sender,
+            datetime.now().astimezone(),
+        )
+    except (OSError, sqlite3.Error) as exc:
+        detail = scrub(str(exc), secrets)
+        logging.getLogger("bridgewatch").debug("alert store failed: %s", detail)
+        typer.echo(f"Error: {detail}", err=True)
+        raise typer.Exit(code=2)
+    finally:
+        store.close()
+    for error in errors:
+        typer.echo(error, err=True)
+    if errors:
+        raise typer.Exit(code=2)
 
 
 if __name__ == "__main__":

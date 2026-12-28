@@ -7,15 +7,19 @@ from pathlib import Path
 
 import pytest
 import typer
+from fakes import FakeSender
 from typer.core import TyperCommand
 from typer.testing import CliRunner, Result
 
 from bridgewatch import __version__
+from bridgewatch.alerts import AlertSendError
 from bridgewatch.backends.base import Snapshot
 from bridgewatch.cli import _enable_debug_logging, app
-from bridgewatch.store import Store
+from bridgewatch.store import AlertRow, Store
 
 runner = CliRunner()
+ALERT_TOPIC = "verysecrettopic123"
+ALERT_TOKEN = "verysecrettoken456"
 
 
 def _write_config(home: Path, text: str) -> None:
@@ -59,6 +63,40 @@ def _seed_store(home: Path, snapshots: list[Snapshot]) -> None:
     for snapshot in snapshots:
         store.insert(snapshot)
     store.close()
+
+
+def _write_alert_config(home: Path) -> None:
+    _write_config(
+        home,
+        "[alert]\n"
+        'ntfy_url = "https://ntfy.example"\n'
+        f'topic = "{ALERT_TOPIC}"\n'
+        f'token = "{ALERT_TOKEN}"\n',
+    )
+
+
+def _seed_no_traffic_active(home: Path, now: datetime) -> None:
+    _seed_store(
+        home,
+        [
+            replace(
+                _snapshot(),
+                timestamp=now - timedelta(hours=25),
+                bytes_read=1000,
+                bytes_written=100,
+            ),
+            replace(
+                _snapshot(),
+                timestamp=now - timedelta(hours=1),
+                bytes_read=1000,
+                bytes_written=100,
+            ),
+        ],
+    )
+
+
+def _install_fake_sender(monkeypatch: pytest.MonkeyPatch, sender: FakeSender) -> None:
+    monkeypatch.setattr("bridgewatch.cli.NtfySender", lambda _config: sender)
 
 
 def _install_fake_backend(monkeypatch: pytest.MonkeyPatch, snapshot: Snapshot) -> None:
@@ -180,7 +218,9 @@ def test_detect_exits_one_when_no_backend_available(
     assert "tor: not available" in result.output
 
 
-@pytest.mark.parametrize("args", [["status"], ["detect"]], ids=["status", "detect"])
+@pytest.mark.parametrize(
+    "args", [["status"], ["detect"], ["alert"]], ids=["status", "detect", "alert"]
+)
 def test_config_error_exits_two(tmp_path: Path, args: list[str]) -> None:
     home = tmp_path / "home"
     home.mkdir()
@@ -730,3 +770,115 @@ def test_history_json_keeps_null_byte_counters(tmp_path: Path) -> None:
     assert day["backend"] == "pi"
     assert day["bytes_read"] is None
     assert day["bytes_written"] is None
+
+
+def test_alert_without_alert_config_prints_disabled_and_exits_zero(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+
+    result = _invoke(["alert"], home)
+
+    assert result.exit_code == 0
+    assert result.stdout.strip() == "Alerts disabled: no [alert] section in config."
+    assert result.stderr == ""
+    assert not _db_path(home).exists()
+
+
+def test_alert_test_without_alert_config_exits_two(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+
+    result = _invoke(["alert", "--test"], home)
+
+    assert result.exit_code == 2
+    assert "not configured" in result.stderr
+
+
+def test_alert_test_sends_one_message_and_keeps_alerts_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    _write_alert_config(home)
+    store = Store(_db_path(home))
+    row = AlertRow("tor", "no_traffic", 100, 100)
+    store.upsert_alert(row)
+    store.close()
+    sender = FakeSender()
+    _install_fake_sender(monkeypatch, sender)
+
+    result = _invoke(["alert", "--test"], home)
+
+    assert result.exit_code == 0
+    assert result.stdout == ""
+    assert result.stderr == ""
+    assert sender.sent == [("home server", "home server: test alert")]
+    store = Store(_db_path(home))
+    assert store.list_alerts() == [row]
+    store.close()
+
+
+def test_alert_test_failure_exits_two_and_hides_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    _write_alert_config(home)
+    sender = FakeSender(AlertSendError(f"send failed: {ALERT_TOPIC} {ALERT_TOKEN}"))
+    _install_fake_sender(monkeypatch, sender)
+
+    result = _invoke(["--debug", "alert", "--test"], home)
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert ALERT_TOPIC not in result.output
+    assert ALERT_TOKEN not in result.output
+    assert "Error:" in result.stderr
+
+
+def test_alert_start_sends_and_writes_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    _write_alert_config(home)
+    _seed_no_traffic_active(home, datetime.now(UTC))
+    sender = FakeSender()
+    _install_fake_sender(monkeypatch, sender)
+
+    result = _invoke(["alert"], home)
+
+    assert result.exit_code == 0
+    assert result.stdout == ""
+    assert result.stderr == ""
+    assert sender.sent == [("home server", "home server: no traffic for 24 hours")]
+    store = Store(_db_path(home))
+    rows = store.list_alerts()
+    store.close()
+    assert len(rows) == 1
+    assert rows[0].backend == "tor"
+    assert rows[0].condition == "no_traffic"
+
+
+def test_alert_send_failure_exits_two_hides_secrets_and_leaves_no_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    _write_alert_config(home)
+    _seed_no_traffic_active(home, datetime.now(UTC))
+    sender = FakeSender(AlertSendError(f"send failed: {ALERT_TOPIC} {ALERT_TOKEN}"))
+    _install_fake_sender(monkeypatch, sender)
+
+    result = _invoke(["--debug", "alert"], home)
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert ALERT_TOPIC not in result.output
+    assert ALERT_TOKEN not in result.output
+    assert "Error:" in result.stderr
+    store = Store(_db_path(home))
+    assert store.list_alerts() == []
+    store.close()

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.5 - 2026-12-27
+
+- Add `alert` command: checks stored history and sends ntfy notifications when a condition starts, persists, or clears.
+- Add the `no_data` alert condition for missing recent checks.
+- Add the `[alert]` config section for the ntfy URL, topic, and optional token.
+- Add hourly alert systemd service and timer.
+- Track fish helper scripts and make `bw-publish` check `CHANGELOG.md`.
+
 ## 0.1.4 - 2026-12-27
 
 - Fix: the 0.1.3 changelog entry was missing from the 0.1.3 release.

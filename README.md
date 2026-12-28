@@ -44,12 +44,24 @@ If the file is missing, it uses the defaults.
 [tor]
 control_socket = "/run/tor/control"
 obfs4_port = 12345  # Replace with your bridge's obfs4 port.
+
+[alert]
+ntfy_url = "https://ntfy.sh"
+topic = "replace-with-a-long-random-topic"
+token = "replace-with-your-token"  # Optional.
 ```
 
 - `tor.control_socket`: path to the local Tor control socket.
   The default is `/run/tor/control`.
 - `tor.obfs4_port`: the obfs4 listening port, from 1 to 65535.
   Set this value. If it is not set, `status` reports a problem.
+- `alert.ntfy_url`: the ntfy server URL. Use `http` or `https` with a host.
+  A trailing `/` is removed.
+- `alert.topic`: the ntfy topic. Use 1 to 64 letters, digits, `_`, or `-`.
+  Choose a long random string and keep it private.
+- `alert.token`: optional ntfy access token.
+
+If the `[alert]` section is missing or empty, alerts are disabled.
 
 Secrets and machine-specific settings live in this file, never in the repo.
 
@@ -177,6 +189,37 @@ bridgewatch record
 `record` prints nothing on success.
 It also stores unhealthy snapshots and still exits 0.
 
+### `bridgewatch alert`
+
+Check stored history and send phone notifications through ntfy.
+If the config has no `[alert]` section, it prints one line and exits 0.
+
+```fish
+bridgewatch alert
+bridgewatch alert --test
+```
+
+Conditions:
+
+- `no_traffic`: the `tor` backend was healthy for 24 hours but its byte counters did not increase.
+- `no_data`: the newest stored snapshot is older than 2 hours.
+
+Each condition can be active, clear, or unknown (not enough data).
+The command sends a notification when a condition starts, again every 24 hours while it persists, and once when it clears.
+An unknown state changes nothing.
+A condition that clears without enough data does not send a resolved message.
+
+The notification title is `home server`.
+The text is generic, such as `home server: no traffic for 24 hours` or `home server: no recent checks`.
+It never includes bridge lines, fingerprints, IP addresses, ports, or backend names.
+The topic and token are never printed or logged.
+
+`--test` sends one test notification and does not read or change alert state.
+It exits 2 if `[alert]` is missing or the send fails.
+
+`alert` prints nothing on success.
+It exits 2 if config, database, or sending fails, or if a condition has no label.
+
 ### `bridgewatch history`
 
 Show per-day traffic and health from stored snapshots.
@@ -222,14 +265,14 @@ Exit code 1 means no backend is available.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Success. For `status`, all snapshots are healthy. For `detect`, at least one backend is available. `record` also exits 0 when the stored snapshot is unhealthy. |
+| 0 | Success. For `status`, all snapshots are healthy. For `detect`, at least one backend is available. `record` also exits 0 when the stored snapshot is unhealthy. `alert` exits 0 when alerts are disabled or nothing needed sending. |
 | 1 | Unhealthy state. `status` found an unhealthy snapshot, including when Tor isn't running or can't be reached, or when no backend applies. `detect` found no available backend. |
-| 2 | Error. This includes a bad config, an invalid option or argument, an unknown backend or format, permission denied for the Tor control socket, or a storage failure. |
+| 2 | Error. This includes a bad config, an invalid option or argument, an unknown backend or format, permission denied for the Tor control socket, a storage failure, or an alert send failure. |
 
 ## Record history automatically
 
 The `deploy/` directory has systemd user units.
-They record a snapshot every 15 minutes and prune old snapshots every week.
+They record a snapshot every 15 minutes, prune old snapshots every week, and check alerts every hour.
 See `deploy/README.md` for install steps.
 
 ## Security notes
@@ -243,6 +286,7 @@ See `deploy/README.md` for install steps.
 - The obfs4 port comes from config.
   It is never hardcoded in code or tests.
 - Secrets and machine-specific settings live in `~/.config/bridgewatch/config.toml`, never in the repo.
+- The ntfy topic and token are never printed or logged. Alert errors hide both values.
 - bridgewatch does not log exceptions with tracebacks.
   The redacting filter does not cover traceback text.
 
