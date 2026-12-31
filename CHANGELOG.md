@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6 - 2026-12-31
+
+- Add `restarted` alert: one notification when the Pi reboots (`server rebooted`) or Tor restarts (`service restarted`).
+
 ## 0.1.5 - 2026-12-27
 
 - Add `alert` command: checks stored history and sends ntfy notifications when a condition starts, persists, or clears.

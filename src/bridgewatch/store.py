@@ -16,7 +16,7 @@ from bridgewatch.backends.base import Snapshot
 SCHEMA_VERSION = 2
 SQLITE_TIMEOUT_S = 10
 _COLUMNS = (
-    "timestamp, backend, healthy, uptime_s, bytes_read, bytes_written, "
+    "id, timestamp, backend, healthy, uptime_s, bytes_read, bytes_written, "
     "clients_24h, details, problems"
 )
 _SNAPSHOTS_TABLE_SQL = (
@@ -71,15 +71,16 @@ def _from_epoch(epoch: int) -> datetime:
 
 def _row_to_snapshot(row: tuple[Any, ...]) -> Snapshot:
     return Snapshot(
-        timestamp=_from_epoch(row[0]),
-        backend=row[1],
-        healthy=bool(row[2]),
-        uptime_s=row[3],
-        bytes_read=row[4],
-        bytes_written=row[5],
-        clients_24h=row[6],
-        details=json.loads(row[7]),
-        problems=tuple(json.loads(row[8])),
+        timestamp=_from_epoch(row[1]),
+        backend=row[2],
+        healthy=bool(row[3]),
+        uptime_s=row[4],
+        bytes_read=row[5],
+        bytes_written=row[6],
+        clients_24h=row[7],
+        details=json.loads(row[8]),
+        problems=tuple(json.loads(row[9])),
+        row_id=row[0],
     )
 
 
@@ -249,7 +250,8 @@ def _delta(current: int, previous: int | None, *, restarted: bool = False) -> in
     return current - previous
 
 
-def _uptime_restarted(current: int | None, previous: int | None) -> bool:
+def uptime_restarted(current: int | None, previous: int | None) -> bool:
+    """Return True when an uptime is lower than the previous uptime."""
     return current is not None and previous is not None and current < previous
 
 
@@ -282,7 +284,7 @@ def aggregate_days(
             local_day = snapshot.timestamp.astimezone().date()
             in_window = start_day <= local_day <= end_day
             acc = days.setdefault(local_day, _DayAccumulator()) if in_window else None
-            restarted = _uptime_restarted(snapshot.uptime_s, prev_uptime)
+            restarted = uptime_restarted(snapshot.uptime_s, prev_uptime)
             if snapshot.uptime_s is not None:
                 prev_uptime = snapshot.uptime_s
 
@@ -380,7 +382,7 @@ def no_traffic_warnings(
         total = 0
         saw_reading = False
         for item in recent:
-            restarted = _uptime_restarted(item.uptime_s, prev_uptime)
+            restarted = uptime_restarted(item.uptime_s, prev_uptime)
             if item.uptime_s is not None:
                 prev_uptime = item.uptime_s
             if item.bytes_read is not None:

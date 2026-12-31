@@ -203,11 +203,16 @@ Conditions:
 
 - `no_traffic`: the `tor` backend was healthy for 24 hours but its byte counters did not increase.
 - `no_data`: the newest stored snapshot is older than 2 hours.
+- `restarted`: the `pi` uptime dropped (the Pi rebooted), or the `tor` uptime dropped (Tor restarted).
+  It sends one notification per restart: `server rebooted` for `pi`, or `service restarted` for `tor`.
+  It has no reminders and no resolved message.
+  A Pi reboot suppresses the matching Tor restart message for the same event.
 
 Each condition can be active, clear, or unknown (not enough data).
 The command sends a notification when a condition starts, again every 24 hours while it persists, and once when it clears.
 An unknown state changes nothing.
 A condition that clears without enough data does not send a resolved message.
+The first alert run after upgrading reports any restart from the previous 24 hours.
 
 The notification title is `home server`.
 The text is generic, such as `home server: no traffic for 24 hours` or `home server: no recent checks`.

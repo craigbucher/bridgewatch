@@ -19,6 +19,7 @@ class Snapshot:
     clients_24h: int | None
     details: Mapping[str, str] = field(default_factory=dict)
     problems: tuple[str, ...] = ()
+    row_id: int | None = field(default=None, compare=False)
 
 
 class Backend(Protocol):

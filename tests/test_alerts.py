@@ -37,7 +37,7 @@ def _snapshot(
     *,
     backend: str = "tor",
     healthy: bool = True,
-    uptime_s: int = 3600,
+    uptime_s: int | None = 3600,
     bytes_read: int | None = 1000,
     bytes_written: int | None = 100,
 ) -> Snapshot:
@@ -319,6 +319,213 @@ def test_no_data_resolves_when_a_new_snapshot_arrives(tmp_path: Path) -> None:
     assert errors == []
     assert sender.sent == [("home server", "home server: no recent checks resolved")]
     assert store.list_alerts() == []
+    store.close()
+
+
+def test_pi_reboot_sends_one_server_rebooted_message(tmp_path: Path) -> None:
+    store = Store(tmp_path / "history.db")
+    store.insert(_snapshot(NOW - timedelta(hours=2), backend="pi", uptime_s=10000))
+    store.insert(_snapshot(NOW - timedelta(hours=1), backend="pi", uptime_s=60))
+    sender = FakeSender()
+
+    errors = run_alerts(store, CONFIG, sender, NOW)
+
+    assert errors == []
+    assert sender.sent == [("home server", "home server: server rebooted")]
+    assert store.list_alerts() == [
+        AlertRow("pi", "restarted", _epoch(NOW - timedelta(hours=1)), 2)
+    ]
+    store.close()
+
+
+def test_tor_restart_sends_one_service_restarted_message(tmp_path: Path) -> None:
+    store = Store(tmp_path / "history.db")
+    store.insert(_snapshot(NOW - timedelta(hours=3), backend="tor", uptime_s=10000))
+    store.insert(_snapshot(NOW - timedelta(hours=1), backend="tor", uptime_s=60))
+    sender = FakeSender()
+
+    errors = run_alerts(store, CONFIG, sender, NOW)
+
+    assert errors == []
+    assert sender.sent == [("home server", "home server: service restarted")]
+    assert store.list_alerts() == [
+        AlertRow("tor", "restarted", _epoch(NOW - timedelta(hours=1)), 2)
+    ]
+    store.close()
+
+
+def _insert_pair(
+    store: Store,
+    timestamp: datetime,
+    *,
+    pi_uptime: int | None,
+    tor_uptime: int | None,
+    tor_first: bool,
+) -> None:
+    """Insert one record run, in _backends() order (tor then pi) or reversed."""
+    entries = (
+        ("tor", tor_uptime),
+        ("pi", pi_uptime),
+    )
+    if not tor_first:
+        entries = tuple(reversed(entries))
+    for backend, uptime in entries:
+        store.insert(_snapshot(timestamp, backend=backend, uptime_s=uptime))
+
+
+@pytest.mark.parametrize("tor_first", [True, False])
+def test_pi_reboot_suppresses_matching_tor_restart(
+    tmp_path: Path, *, tor_first: bool
+) -> None:
+    store = Store(tmp_path / "history.db")
+    before = NOW - timedelta(hours=2)
+    after = NOW - timedelta(hours=1)
+    _insert_pair(store, before, pi_uptime=10000, tor_uptime=9000, tor_first=tor_first)
+    _insert_pair(store, after, pi_uptime=30, tor_uptime=20, tor_first=tor_first)
+    sender = FakeSender()
+
+    errors = run_alerts(store, CONFIG, sender, NOW)
+
+    assert errors == []
+    assert sender.sent == [("home server", "home server: server rebooted")]
+    assert store.list_alerts() == [
+        AlertRow("pi", "restarted", _epoch(after), 4 if tor_first else 3),
+        AlertRow("tor", "restarted", _epoch(after), 3 if tor_first else 4),
+    ]
+    store.close()
+
+
+@pytest.mark.parametrize("tor_first", [True, False])
+def test_delayed_tor_restart_after_clock_jump_is_still_suppressed(
+    tmp_path: Path, *, tor_first: bool
+) -> None:
+    store = Store(tmp_path / "history.db")
+    before = NOW - timedelta(hours=3)
+    boot = NOW - timedelta(hours=2)
+    jumped = NOW + timedelta(hours=1)
+    _insert_pair(store, before, pi_uptime=10000, tor_uptime=9000, tor_first=tor_first)
+    _insert_pair(store, boot, pi_uptime=10, tor_uptime=None, tor_first=tor_first)
+    # The Pi reading from the boot run (10s) would not suppress the Tor
+    # restart (20s uptime). Only the same-run Pi reading (40s) does.
+    _insert_pair(store, jumped, pi_uptime=40, tor_uptime=20, tor_first=tor_first)
+    sender = FakeSender()
+
+    errors = run_alerts(store, CONFIG, sender, NOW)
+
+    assert errors == []
+    assert sender.sent == [("home server", "home server: server rebooted")]
+    assert store.list_alerts() == [
+        AlertRow("pi", "restarted", _epoch(boot), 4 if tor_first else 3),
+        AlertRow("tor", "restarted", _epoch(jumped), 5 if tor_first else 6),
+    ]
+    store.close()
+
+
+def test_second_restart_sends_again_within_24h(tmp_path: Path) -> None:
+    store = Store(tmp_path / "history.db")
+    store.insert(_snapshot(NOW - timedelta(hours=4), backend="tor", uptime_s=10000))
+    store.insert(_snapshot(NOW - timedelta(hours=3), backend="tor", uptime_s=100))
+    first_now = NOW - timedelta(hours=2)
+    sender = FakeSender()
+
+    first_errors = run_alerts(store, CONFIG, sender, first_now)
+
+    assert first_errors == []
+    assert sender.sent == [("home server", "home server: service restarted")]
+
+    store.insert(_snapshot(NOW - timedelta(hours=1), backend="tor", uptime_s=50))
+    second_errors = run_alerts(store, CONFIG, sender, NOW)
+
+    assert second_errors == []
+    assert sender.sent == [
+        ("home server", "home server: service restarted"),
+        ("home server", "home server: service restarted"),
+    ]
+    assert store.list_alerts() == [
+        AlertRow("tor", "restarted", _epoch(NOW - timedelta(hours=1)), 3)
+    ]
+    store.close()
+
+
+def test_restart_is_not_sent_again_on_next_run(tmp_path: Path) -> None:
+    store = Store(tmp_path / "history.db")
+    store.insert(_snapshot(NOW - timedelta(hours=2), backend="pi", uptime_s=10000))
+    store.insert(_snapshot(NOW - timedelta(hours=1), backend="pi", uptime_s=60))
+    sender = FakeSender()
+
+    run_alerts(store, CONFIG, sender, NOW)
+    errors = run_alerts(store, CONFIG, sender, NOW)
+
+    assert errors == []
+    assert sender.sent == [("home server", "home server: server rebooted")]
+    store.close()
+
+
+def test_restart_detects_drop_across_none_uptime(tmp_path: Path) -> None:
+    store = Store(tmp_path / "history.db")
+    store.insert(_snapshot(NOW - timedelta(hours=3), backend="tor", uptime_s=10000))
+    store.insert(_snapshot(NOW - timedelta(hours=2), backend="tor", uptime_s=None))
+    store.insert(_snapshot(NOW - timedelta(hours=1), backend="tor", uptime_s=60))
+    sender = FakeSender()
+
+    errors = run_alerts(store, CONFIG, sender, NOW)
+
+    assert errors == []
+    assert sender.sent == [("home server", "home server: service restarted")]
+    store.close()
+
+
+def test_restart_needs_two_readings_with_uptime(tmp_path: Path) -> None:
+    store = Store(tmp_path / "history.db")
+    store.insert(_snapshot(NOW - timedelta(hours=2), backend="tor", uptime_s=None))
+    store.insert(_snapshot(NOW - timedelta(hours=1), backend="tor", uptime_s=60))
+    sender = FakeSender()
+
+    errors = run_alerts(store, CONFIG, sender, NOW)
+
+    assert errors == []
+    assert sender.sent == []
+    assert store.list_alerts() == []
+    store.close()
+
+
+def test_restart_with_earlier_post_reboot_timestamp_is_detected(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "history.db")
+    store.insert(_snapshot(NOW - timedelta(hours=1), backend="pi", uptime_s=10000))
+    store.insert(_snapshot(NOW - timedelta(hours=6), backend="pi", uptime_s=30))
+    sender = FakeSender()
+
+    errors = run_alerts(store, CONFIG, sender, NOW)
+
+    assert errors == []
+    assert sender.sent == [("home server", "home server: server rebooted")]
+    assert store.list_alerts() == [
+        AlertRow("pi", "restarted", _epoch(NOW - timedelta(hours=6)), 2)
+    ]
+    store.close()
+
+
+def test_failed_restart_send_retries_on_next_run(tmp_path: Path) -> None:
+    store = Store(tmp_path / "history.db")
+    store.insert(_snapshot(NOW - timedelta(hours=2), backend="tor", uptime_s=10000))
+    store.insert(_snapshot(NOW - timedelta(hours=1), backend="tor", uptime_s=60))
+    failing = FakeSender(AlertSendError("send failed: HTTP 500"))
+
+    first_errors = run_alerts(store, CONFIG, failing, NOW)
+
+    assert len(first_errors) == 1
+    assert store.list_alerts() == []
+
+    sender = FakeSender()
+    second_errors = run_alerts(store, CONFIG, sender, NOW)
+
+    assert second_errors == []
+    assert sender.sent == [("home server", "home server: service restarted")]
+    assert store.list_alerts() == [
+        AlertRow("tor", "restarted", _epoch(NOW - timedelta(hours=1)), 2)
+    ]
     store.close()
 
 
