@@ -172,6 +172,13 @@ With `--backend all`, backends that do not apply to this machine are skipped.
 An applicable backend is always collected, even when it is down.
 So a missing Tor socket shows as an unhealthy `tor` snapshot.
 
+When Tor reports `status/clients-seen`, the `tor` table shows a `Countries (24 h)` row, for example `IR 40, DE 16, US 16, CH 8, CN 8`.
+Countries are sorted by count (highest first), then by code.
+Unknown countries show as `??`.
+Tor rounds each country count up to a multiple of 8, so the numbers are approximate.
+The table prints this note below it.
+JSON output includes the same string in `details.countries` (absent when the summary is missing or malformed).
+
 Exit code 0 means all snapshots are healthy.
 Exit code 1 means at least one snapshot is unhealthy, or no backend applies.
 

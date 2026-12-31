@@ -186,6 +186,24 @@ def test_details_use_readable_labels() -> None:
         assert label in output
 
 
+def test_countries_row_and_rounding_note() -> None:
+    snapshot = _snapshot(details={"version": "0.4.8.12", "countries": "IR 40, US 16"})
+
+    output = _render_table(snapshot, force_terminal=True, color_system="standard")
+
+    assert "Countries (24 h)" in output
+    assert "IR 40, US 16" in output
+    assert "Tor rounds each country count up to a multiple of 8." in output
+    assert "2m" in output
+
+
+def test_rounding_note_omitted_without_countries() -> None:
+    output = _render_table(_snapshot())
+
+    assert "Countries (24 h)" not in output
+    assert "multiple of 8" not in output
+
+
 def test_healthy_table_has_no_problems_section() -> None:
     output = _render_table(_snapshot())
 

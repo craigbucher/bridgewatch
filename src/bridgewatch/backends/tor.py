@@ -46,8 +46,8 @@ def _parse_int(value: str | None) -> int | None:
     return parsed
 
 
-def _parse_clients_seen(summary: str | None) -> int | None:
-    # Tor rounds each country count up to a multiple of 8, so the sum is approximate.
+def _parse_countries(summary: str | None) -> list[tuple[str, int]] | None:
+    """Return (country code, count) pairs from a clients-seen summary."""
     if not summary:
         return None
     marker = "CountrySummary="
@@ -57,16 +57,31 @@ def _parse_clients_seen(summary: str | None) -> int | None:
     raw = summary[index + len(marker) :].split(" ", 1)[0]
     if not raw:
         return None
-    total = 0
+    countries: list[tuple[str, int]] = []
     for part in raw.split(","):
-        _, sep, count = part.partition("=")
-        if not sep:
+        code, sep, count = part.partition("=")
+        if not sep or not code:
             return None
         try:
-            total += int(count)
+            value = int(count)
         except ValueError:
             return None
-    return total
+        countries.append((code.upper(), value))
+    return countries
+
+
+def _format_countries(countries: list[tuple[str, int]]) -> str:
+    """Format country counts as ``IR 40, DE 16``, sorted by count then code."""
+    ordered = sorted(countries, key=lambda item: (-item[1], item[0]))
+    return ", ".join(f"{code} {count}" for code, count in ordered)
+
+
+def _parse_clients_seen(summary: str | None) -> int | None:
+    # Tor rounds each country count up to a multiple of 8, so the sum is approximate.
+    countries = _parse_countries(summary)
+    if countries is None:
+        return None
+    return sum(count for _, count in countries)
 
 
 def _hash_fingerprint(fingerprint: str | None) -> str | None:
@@ -245,6 +260,12 @@ class TorBackend:
         if fingerprint_sha1:
             details["fingerprint_sha1"] = fingerprint_sha1
 
+        countries = _parse_countries(info.get("status/clients-seen"))
+        clients_24h: int | None = None
+        if countries is not None:
+            clients_24h = sum(count for _, count in countries)
+            details["countries"] = _format_countries(countries)
+
         return Snapshot(
             timestamp=timestamp,
             backend=self.name,
@@ -252,7 +273,7 @@ class TorBackend:
             uptime_s=uptime_s,
             bytes_read=_parse_int(info.get("traffic/read")),
             bytes_written=_parse_int(info.get("traffic/written")),
-            clients_24h=_parse_clients_seen(info.get("status/clients-seen")),
+            clients_24h=clients_24h,
             details=details,
             problems=tuple(problems),
         )

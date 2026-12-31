@@ -119,6 +119,7 @@ def test_healthy_snapshot(socket_path: Path) -> None:
     assert snapshot.bytes_read == 1024
     assert snapshot.bytes_written == 2048
     assert snapshot.clients_24h == 24
+    assert snapshot.details["countries"] == "US 16, DE 8"
     assert snapshot.details["version"] == "0.4.8.12"
     assert snapshot.details["bootstrap_phase"] == "Done"
     assert "note" not in snapshot.details
@@ -530,6 +531,63 @@ def test_parse_int(raw: str | None, expected: int | None) -> None:
 )
 def test_parse_clients_seen(summary: str | None, expected: int | None) -> None:
     assert _parse_clients_seen(summary) == expected
+
+
+def test_parse_clients_seen_rejects_empty_country_code() -> None:
+    assert _parse_clients_seen("CountrySummary=us=16,=8") is None
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        pytest.param(
+            'TimeStarted="x" CountrySummary=ir=40,de=16,us=16,ch=8,cn=8',
+            "IR 40, DE 16, US 16, CH 8, CN 8",
+            id="sorted-by-count-then-code",
+        ),
+        pytest.param(
+            "CountrySummary=zz=8,aa=8,mm=16",
+            "MM 16, AA 8, ZZ 8",
+            id="ties-sort-by-code",
+        ),
+        pytest.param(
+            "CountrySummary=??=8,us=16",
+            "US 16, ?? 8",
+            id="unknown-country-kept",
+        ),
+    ],
+)
+def test_countries_detail(socket_path: Path, summary: str, expected: str) -> None:
+    info = dict(GOOD_INFO)
+    info["status/clients-seen"] = summary
+    backend, _, _ = make_backend(socket_path, info)
+
+    snapshot = backend.collect()
+
+    assert snapshot.healthy is True
+    assert snapshot.details["countries"] == expected
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        pytest.param("CountrySummary=us=16,=8", id="empty-code"),
+        pytest.param("garbage", id="garbage"),
+        pytest.param(None, id="missing"),
+        pytest.param("CountrySummary=US=x", id="not-a-number"),
+    ],
+)
+def test_malformed_clients_seen_omits_countries(
+    socket_path: Path, summary: str | None
+) -> None:
+    info = dict(GOOD_INFO)
+    info["status/clients-seen"] = summary
+    backend, _, _ = make_backend(socket_path, info)
+
+    snapshot = backend.collect()
+
+    assert snapshot.clients_24h is None
+    assert "countries" not in snapshot.details
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@
 ## 0.1.6 - 2026-12-31
 
 - Add `restarted` alert: one notification when the Pi reboots (`server rebooted`) or Tor restarts (`service restarted`).
+- `status` shows per-country client counts (`Countries (24 h)`) from Tor's `status/clients-seen` summary, with a note that Tor rounds each count up to a multiple of 8.
 
 ## 0.1.5 - 2026-12-27
 

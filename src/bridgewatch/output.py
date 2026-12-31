@@ -20,7 +20,10 @@ _DETAIL_LABELS = {
     "note": "Note",
     "reachability": "Reachability",
     "throttled": "Throttled (raw)",
+    "countries": "Countries (24 h)",
 }
+
+_COUNTRIES_NOTE = "Tor rounds each country count up to a multiple of 8."
 
 
 def format_uptime(seconds: int | None) -> str:
@@ -114,6 +117,8 @@ def format_table(snapshots: Sequence[Snapshot]) -> Group:
     renderables: list[RenderableType] = []
     for snapshot in snapshots:
         renderables.append(_snapshot_table(snapshot))
+        if "countries" in snapshot.details:
+            renderables.append(Text(_COUNTRIES_NOTE, style="dim"))
         if snapshot.problems:
             lines = "\n".join(f"✘ {problem}" for problem in snapshot.problems)
             renderables.append(Text(lines, style="red"))
